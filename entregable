@@ -1,0 +1,112 @@
+ENTREGABLE – Spring Boot con JPA: relación uno a muchos (Producto – Comentarios)
+================================================================================
+
+1. Revisión de modelos, controladores y repositorios
+----------------------------------------------------
+Anotaciones que configuran la relación:
+- En Product:  @OneToMany(mappedBy = "producto", cascade = CascadeType.ALL,
+               fetch = FetchType.EAGER) sobre Set<Comment> comentarios,
+               junto con @JsonManagedReference.
+- En Comment:  @ManyToOne(fetch = FetchType.LAZY) sobre Product producto,
+               junto con @JsonBackReference.
+
+Endpoint que asigna el producto al comentario:
+- POST /comentario/{productId} (controlador Comentario). Busca el producto con
+  repoProducto.findById(productId) y, si existe, llama a
+  comentario.setProducto(...) antes de guardar el comentario.
+  (POST /comentario sin id crea un comentario sin producto asociado.)
+
+Repositorios: productoRepo extiende JpaRepository<Product, String> y
+comentarioRepo extiende JpaRepository<Comment, String>; el segundo parámetro
+es String porque los identificadores son UUID guardados como texto.
+
+2. Tablas creadas por Hibernate
+-------------------------------
+Con ddl-auto=update y la estrategia de nombres de Spring Boot (camelCase a
+snake_case), el esquema esperado es:
+
+  producto
+    id               varchar(255)  PRIMARY KEY
+    nombre           varchar(255)
+    descripcion      varchar(255)
+    lote             varchar(255)
+    precio_unitario  real (float4)
+    fecha_caducidad  date
+
+  comentarios
+    id               varchar(255)  PRIMARY KEY
+    username         varchar(255)
+    comentario_corto varchar(255)
+    estrellas        smallint
+    comentario_largo varchar(255)
+    imagen1          varchar(255)
+    imagen2          varchar(255)
+    producto_id      varchar(255)  FOREIGN KEY -> producto(id)
+
+Para comprobarlo en el Dev Container:
+  psql -h db -U chochos -d chochos
+  \d producto
+  \d comentarios
+
+- Clave primaria: la columna id en cada tabla.
+- Llave foránea: producto_id, en la tabla comentarios.
+
+3. Preguntas
+------------
+¿En qué tabla queda la llave foránea y qué propiedad de Java la controla?
+  En la tabla del lado "muchos": comentarios, en la columna producto_id. La
+  controla la propiedad Comment.producto (el lado propietario, con
+  @ManyToOne). Product.comentarios es el lado inverso: mappedBy = "producto"
+  indica que esa colección solo refleja lo que guarda Comment.producto. Por
+  eso, para asociar un comentario hay que asignar comentario.setProducto(p);
+  agregarlo solo al Set del producto no escribe la llave foránea.
+
+¿Cuál es la diferencia entre List y Set?
+  Una List conserva el orden de inserción, permite elementos repetidos y se
+  accede por índice. Un Set no permite repetidos (según equals y hashCode) y,
+  en general, no garantiza orden. Product usa Set<Comment>; como Comment no
+  redefine equals/hashCode, la unicidad se decide por referencia del objeto,
+  no por id, así que hay que tener cuidado antes de depender de ella.
+
+¿Por qué los identificadores son String y qué tipo de valor guardan?
+  Porque usan @GeneratedValue(strategy = GenerationType.UUID): JPA genera un
+  UUID (identificador universal único de 128 bits), por ejemplo
+  "3f2b8c1e-9a4d-4e7b-b1c2-6d5e8f9a0b1c", y aquí se guarda como texto en un
+  String. Los UUID se pueden generar sin consultar a la base de datos, no son
+  secuenciales (no revelan cuántos registros hay ni son fáciles de adivinar
+  en una URL) y no chocan si se combinan datos de varias fuentes.
+
+¿Qué ocurre al eliminar un producto con comentarios? ¿Qué cambia sin
+CascadeType.ALL?
+  Con CascadeType.ALL, DELETE /producto/{id} hace que JPA elimine primero los
+  comentarios del producto y después el producto, así que no quedan
+  comentarios huérfanos. La propagación va de Product hacia Comment; borrar un
+  comentario no borra su producto.
+  Sin CascadeType.ALL (al menos sin REMOVE), JPA intentaría borrar solo el
+  producto. Como comentarios.producto_id sigue apuntando a él y la llave
+  foránea no tiene ON DELETE CASCADE, PostgreSQL rechaza el borrado por
+  violación de integridad referencial y Spring responde con un error
+  (DataIntegrityViolationException). Habría que borrar o desasociar antes los
+  comentarios. Además, sin PERSIST tampoco se guardarían automáticamente los
+  comentarios nuevos al guardar un producto.
+
+¿Qué diferencia práctica hay entre los FetchType de Product y Comment?
+  Product.comentarios es EAGER: al cargar un producto, Hibernate trae también
+  sus comentarios, así que GET /productos y GET /comentarios/{productId}
+  funcionan aunque spring.jpa.open-in-view=false haya cerrado la sesión. El
+  costo es que siempre se cargan todos los comentarios, aunque no se usen
+  (más consultas o datos de más; por ejemplo, el problema N+1 al listar
+  muchos productos).
+  Comment.producto es LAZY: al cargar un comentario no se trae el producto;
+  Hibernate deja un proxy y solo consulta el producto si se accede a él
+  mientras la sesión está abierta. Si se accede después de cerrarse, ocurre
+  LazyInitializationException. En la API no hay problema porque
+  @JsonBackReference evita que Jackson serialice Comment.producto.
+  Estos valores invierten los predeterminados de JPA (@OneToMany es LAZY y
+  @ManyToOne es EAGER por defecto).
+
+4. Ajuste
+---------
+Para que la aplicación se conecte a PostgreSQL dentro del Dev Container, se
+cambió en application.properties el host de localhost a db:
+  spring.datasource.url=jdbc:postgresql://db:5432/chochos
